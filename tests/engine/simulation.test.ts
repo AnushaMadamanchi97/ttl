@@ -77,6 +77,33 @@ function arpNetwork() {
   return { network, pcA, pcB, pcC };
 }
 
+// Same topology as the "delivers A -> R1 -> R2 -> B" test below, but as a
+// reusable builder for ping's round-trip tests, which need routes in both
+// directions (that test only ever sends one way).
+function twoRouterNetwork() {
+  const network = new Network();
+  const r1 = network.addDevice("router", "R1", 2);
+  const r2 = network.addDevice("router", "R2", 2);
+  const pcA = network.addDevice("computer", "A");
+  const pcB = network.addDevice("computer", "B");
+
+  network.connect(r1.interfaces[0], pcA.interfaces[0]);
+  network.connect(r1.interfaces[1], r2.interfaces[0]);
+  network.connect(r2.interfaces[1], pcB.interfaces[0]);
+
+  network.setIpAddress(r1.interfaces[0], "10.0.0.1/24");
+  network.setIpAddress(r1.interfaces[1], "10.0.2.1/30");
+  network.setIpAddress(r2.interfaces[0], "10.0.2.2/30");
+  network.setIpAddress(r2.interfaces[1], "10.0.1.1/24");
+
+  network.setIpAddress(pcA.interfaces[0], "10.0.0.10/24");
+  network.setDefaultGateway(pcA.interfaces[0], "10.0.0.1");
+  network.setIpAddress(pcB.interfaces[0], "10.0.1.10/24");
+  network.setDefaultGateway(pcB.interfaces[0], "10.0.1.1");
+
+  return { network, r1, r2, pcA, pcB };
+}
+
 describe("Simulation", () => {
   it("lets a switch learn the source MAC of an arriving frame", () => {
     const network = new Network();
@@ -428,7 +455,7 @@ describe("IP routing", () => {
 
     const inbox = sim.getInbox(pcB);
     expect(inbox).toHaveLength(1);
-    expect(inbox[0].payload).toMatchObject({ kind: "ipv4", data: "hello" });
+    expect(inbox[0].payload).toMatchObject({ kind: "ipv4", data: { kind: "text", text: "hello" } });
   });
 
   it("drops the TTL by exactly 1 passing through one router", () => {
@@ -609,5 +636,165 @@ describe("IP routing", () => {
 
     const [frame] = sim.getInbox(pcB);
     expect(frame.payload).toMatchObject({ kind: "ipv4", ttl: 8 });
+  });
+});
+
+describe("ping", () => {
+  it("pings a computer on the same subnet", () => {
+    const { network, pcA, pcB } = arpNetwork();
+    const sim = new Simulation(network);
+
+    const replies: { sequence: number; replyFromIp: string; roundTripTicks: number }[] = [];
+    sim.on("ping-reply", (payload) => replies.push(payload));
+
+    sim.ping(pcA.interfaces[0], pcB.interfaces[0].ip as string);
+    settle(sim);
+
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toMatchObject({ sequence: 1, replyFromIp: pcB.interfaces[0].ip });
+    expect(replies[0].roundTripTicks).toBeGreaterThan(0);
+  });
+
+  it("pings across one router", () => {
+    const { network, pcA, pcB } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const replies: { replyFromIp: string }[] = [];
+    sim.on("ping-reply", (payload) => replies.push(payload));
+
+    sim.ping(pcA.interfaces[0], pcB.interfaces[0].ip as string);
+    settle(sim, 30);
+
+    expect(replies).toHaveLength(1);
+    expect(replies[0].replyFromIp).toBe(pcB.interfaces[0].ip);
+  });
+
+  it("pings across two routers with the TTL arriving decreased by 2", () => {
+    const { network, r1, r2, pcA, pcB } = twoRouterNetwork();
+    const sim = new Simulation(network);
+    sim.addRoute(r1, "10.0.1.0/24", r2.interfaces[0].ip as string);
+    sim.addRoute(r2, "10.0.0.0/24", r1.interfaces[1].ip as string);
+
+    const replies: unknown[] = [];
+    sim.on("ping-reply", (payload) => replies.push(payload));
+
+    sim.ping(pcA.interfaces[0], pcB.interfaces[0].ip as string, 1, 10);
+    settle(sim, 40);
+
+    expect(replies).toHaveLength(1);
+    const [frame] = sim.getInbox(pcB);
+    expect(frame.payload).toMatchObject({ kind: "ipv4", ttl: 8 });
+  });
+
+  it("pings the router itself", () => {
+    const { network, router, pcA } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const replies: { replyFromIp: string }[] = [];
+    sim.on("ping-reply", (payload) => replies.push(payload));
+
+    sim.ping(pcA.interfaces[0], router.interfaces[0].ip as string);
+    settle(sim);
+
+    expect(replies).toHaveLength(1);
+    expect(replies[0].replyFromIp).toBe(router.interfaces[0].ip);
+  });
+
+  it("gets time-exceeded from the right router when the TTL is too low", () => {
+    const { network, r1, r2, pcA, pcB } = twoRouterNetwork();
+    const sim = new Simulation(network);
+    sim.addRoute(r1, "10.0.1.0/24", r2.interfaces[0].ip as string);
+    sim.addRoute(r2, "10.0.0.0/24", r1.interfaces[1].ip as string);
+
+    const replies: unknown[] = [];
+    const failed: { sequence: number; reason: string; replyFromIp?: string }[] = [];
+    sim.on("ping-reply", (payload) => replies.push(payload));
+    sim.on("ping-failed", (payload) => failed.push(payload));
+
+    // R1 decrements 2 -> 1 and forwards; R2 decrements 1 -> 0 and drops.
+    sim.ping(pcA.interfaces[0], pcB.interfaces[0].ip as string, 1, 2);
+    settle(sim, 40);
+
+    expect(replies).toHaveLength(0);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({
+      sequence: 1,
+      reason: "time-exceeded",
+      replyFromIp: r2.interfaces[0].ip,
+    });
+  });
+
+  it("gets destination-unreachable for a host with no matching route", () => {
+    const { network, router, pcA } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const failed: { sequence: number; reason: string; replyFromIp?: string }[] = [];
+    sim.on("ping-failed", (payload) => failed.push(payload));
+
+    sim.ping(pcA.interfaces[0], "203.0.113.5");
+    settle(sim);
+
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({
+      sequence: 1,
+      reason: "destination-unreachable",
+      replyFromIp: router.interfaces[0].ip,
+    });
+  });
+
+  it("matches sequence numbers between requests and replies", () => {
+    const { network, pcA, pcB } = arpNetwork();
+    const sim = new Simulation(network);
+
+    const replies: { sequence: number }[] = [];
+    sim.on("ping-reply", (payload) => replies.push(payload));
+
+    sim.ping(pcA.interfaces[0], pcB.interfaces[0].ip as string, 3);
+    settle(sim);
+
+    expect(replies).toHaveLength(3);
+    expect(replies.map((r) => r.sequence)).toEqual([1, 2, 3]);
+  });
+
+  it("fails a ping directly with no wire ICMP when the host's own ARP never resolves, and leaves nothing pending", () => {
+    const { network, pcA } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const failed: { sequence: number; reason: string; replyFromIp?: string }[] = [];
+    sim.on("ping-failed", (payload) => failed.push(payload));
+
+    sim.ping(pcA.interfaces[0], "10.0.0.99"); // nobody owns this address, same subnet as A
+    settle(sim, 50);
+
+    expect(failed).toEqual([
+      expect.objectContaining({
+        sequence: 1,
+        reason: "destination-unreachable",
+        replyFromIp: pcA.interfaces[0].ip,
+      }),
+    ]);
+  });
+
+  it("times out if nothing ever answers, e.g. a cable unplugged mid-ping", () => {
+    const { network, pcA, pcB } = arpNetwork();
+    const sim = new Simulation(network);
+
+    // Pre-warm ARP both directions so the real ping needs no resolution at all.
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "warm");
+    sim.sendIp(pcB.interfaces[0], pcA.interfaces[0].ip as string, "warm");
+    settle(sim);
+
+    const failed: { sequence: number; reason: string; replyFromIp?: string }[] = [];
+    sim.on("ping-failed", (payload) => failed.push(payload));
+
+    sim.ping(pcA.interfaces[0], pcB.interfaces[0].ip as string);
+    // The echo-request is already in flight (MAC known, sent synchronously
+    // above); pulling the cable now drops it mid-flight on the next tick,
+    // per Simulation.send's documented "link re-resolved in tick()" behavior.
+    network.disconnect(pcA.interfaces[0]);
+    settle(sim, 30);
+
+    expect(failed).toEqual([expect.objectContaining({ sequence: 1, reason: "timeout" })]);
+    expect(failed[0].replyFromIp).toBeUndefined();
   });
 });

@@ -21,12 +21,48 @@ export interface ArpReplyPayload {
   senderIp: string;
 }
 
+export interface IcmpEchoRequest {
+  kind: "echo-request";
+  id: number;
+  sequence: number;
+}
+
+export interface IcmpEchoReply {
+  kind: "echo-reply";
+  id: number;
+  sequence: number;
+}
+
+export interface IcmpTimeExceeded {
+  kind: "time-exceeded";
+  // The packet that got dropped, carried back so a ping can find the
+  // id/sequence to correlate — mirrors real ICMP embedding the original
+  // datagram inside its error payload.
+  original: Ipv4Data;
+}
+
+export interface IcmpDestinationUnreachable {
+  kind: "destination-unreachable";
+  original: Ipv4Data;
+}
+
+export type IcmpMessage =
+  IcmpEchoRequest | IcmpEchoReply | IcmpTimeExceeded | IcmpDestinationUnreachable;
+
+export interface IcmpPayload {
+  kind: "icmp";
+  message: IcmpMessage;
+}
+
+// What an IPv4 packet carries: plain data, or an ICMP control message.
+export type Ipv4Data = TextPayload | IcmpPayload;
+
 export interface Ipv4Payload {
   kind: "ipv4";
   srcIp: string;
   dstIp: string;
   ttl: number;
-  data: string;
+  data: Ipv4Data;
 }
 
 export type FramePayload = TextPayload | ArpRequestPayload | ArpReplyPayload | Ipv4Payload;
@@ -51,7 +87,7 @@ interface PendingPacket {
   srcIp: string;
   dstIp: string;
   ttl: number;
-  data: string;
+  data: Ipv4Data;
 }
 
 interface PendingQueue {
@@ -61,10 +97,23 @@ interface PendingQueue {
   packets: PendingPacket[];
 }
 
+interface PendingPing {
+  from: NetworkInterface;
+  dstIp: string;
+  // sequence -> tick it was sent; an entry is removed as soon as that
+  // sequence resolves (reply, ICMP error, local failure, or timeout).
+  sentAtTick: Map<number, number>;
+}
+
 // A normal ARP round trip through a couple of switches costs up to ~4 ticks
 // (2 each direction). 8 gives comfortable headroom above any legitimately
 // resolving case while staying a small, finite, fail-fast bound.
 const ARP_TIMEOUT_TICKS = 8;
+
+// Generous enough to cover a full ping round trip across a couple of
+// routers, each direction potentially needing a fresh ARP resolution, while
+// staying a small, finite, fail-fast bound — same rationale as above.
+const PING_TIMEOUT_TICKS = 24;
 
 interface InFlightFrame {
   frame: Frame;
@@ -79,7 +128,22 @@ interface SimulationEvents {
   "arp-learned": { device: Device; ip: string; mac: string };
   "packet-expired": { device: Device; at: NetworkInterface; frame: Frame };
   "no-route": { device: Device; at: NetworkInterface; frame: Frame };
-  "host-unreachable": { device: Device; ip: string; srcIp: string; dstIp: string; data: string };
+  "host-unreachable": { device: Device; ip: string; srcIp: string; dstIp: string; data: Ipv4Data };
+  "ping-reply": {
+    from: NetworkInterface;
+    dstIp: string;
+    sequence: number;
+    roundTripTicks: number;
+    replyFromIp: string;
+  };
+  "ping-failed": {
+    from: NetworkInterface;
+    dstIp: string;
+    sequence: number;
+    reason: "time-exceeded" | "destination-unreachable" | "timeout";
+    // No one answered for "timeout" — there's no IP to attribute it to.
+    replyFromIp?: string;
+  };
 }
 
 type Listener<E extends keyof SimulationEvents> = (payload: SimulationEvents[E]) => void;
@@ -94,6 +158,8 @@ export class Simulation {
   private arpCaches = new Map<string, Map<string, string>>();
   private staticRoutes = new Map<string, RouteEntry[]>();
   private pendingQueues = new Map<string, PendingQueue>();
+  private pendingPings = new Map<number, PendingPing>();
+  private nextPingId = 1;
   private tickCount = 0;
   private listeners: Partial<Record<keyof SimulationEvents, AnyListener[]>> = {};
 
@@ -116,6 +182,7 @@ export class Simulation {
   tick(): void {
     this.tickCount++;
     this.expireStalePendingQueues();
+    this.expireStalePings();
 
     const toDeliver = this.inFlight;
     this.inFlight = [];
@@ -154,7 +221,9 @@ export class Simulation {
       (route) => networkAddress(nextHopIp, route.prefixLength) === route.network,
     );
     if (!viaRoute) {
-      throw new Error(`Router has no directly-connected interface that can reach next hop ${nextHopIp}`);
+      throw new Error(
+        `Router has no directly-connected interface that can reach next hop ${nextHopIp}`,
+      );
     }
 
     const routes = this.staticRoutes.get(router.id) ?? [];
@@ -163,6 +232,20 @@ export class Simulation {
   }
 
   sendIp(from: NetworkInterface, dstIp: string, data: string, ttl = 64): void {
+    this.sendIpv4Data(from, dstIp, { kind: "text", text: data }, ttl);
+  }
+
+  ping(fromInterface: NetworkInterface, dstIp: string, count = 1, ttl = 64): void {
+    const id = this.nextPingId++;
+    const sentAtTick = new Map<number, number>();
+    for (let sequence = 1; sequence <= count; sequence++) {
+      sentAtTick.set(sequence, this.tickCount);
+      this.sendIcmpFromHost(fromInterface, dstIp, { kind: "echo-request", id, sequence }, ttl);
+    }
+    this.pendingPings.set(id, { from: fromInterface, dstIp, sentAtTick });
+  }
+
+  private sendIpv4Data(from: NetworkInterface, dstIp: string, data: Ipv4Data, ttl = 64): void {
     if (from.ip === undefined || from.prefixLength === undefined) {
       throw new Error(`Interface ${from.id} has no IP configuration`);
     }
@@ -173,6 +256,113 @@ export class Simulation {
     }
 
     this.sendOrQueueIpv4(from, nextHopIp, { srcIp: from.ip, dstIp, ttl, data });
+  }
+
+  private sendIcmpFromHost(
+    from: NetworkInterface,
+    dstIp: string,
+    message: IcmpMessage,
+    ttl = 64,
+  ): void {
+    this.sendIpv4Data(from, dstIp, { kind: "icmp", message }, ttl);
+  }
+
+  // Routers never have a default gateway (Network.setDefaultGateway only
+  // allows computers), so replying to or erroring about a packet must go
+  // through the router's own routing table instead — same lookup forwardIpv4 uses.
+  private sendIcmpFromRouter(
+    router: Device,
+    srcIp: string,
+    dstIp: string,
+    message: IcmpMessage,
+    ttl = 64,
+  ): void {
+    const route = this.findRoute(router, dstIp);
+    if (!route) {
+      return; // No path back to the sender — the error is itself undeliverable.
+    }
+    const nextHopIp = route.nextHopIp ?? dstIp;
+    this.sendOrQueueIpv4(route.iface, nextHopIp, {
+      srcIp,
+      dstIp,
+      ttl,
+      data: { kind: "icmp", message },
+    });
+  }
+
+  private isIcmpError(data: Ipv4Data): boolean {
+    return (
+      data.kind === "icmp" &&
+      (data.message.kind === "time-exceeded" || data.message.kind === "destination-unreachable")
+    );
+  }
+
+  private resolvePendingPing(id: number, sequence: number, replyFromIp: string): void {
+    const pending = this.pendingPings.get(id);
+    const sentTick = pending?.sentAtTick.get(sequence);
+    if (!pending || sentTick === undefined) {
+      return;
+    }
+    pending.sentAtTick.delete(sequence);
+    this.emit("ping-reply", {
+      from: pending.from,
+      dstIp: pending.dstIp,
+      sequence,
+      roundTripTicks: this.tickCount - sentTick,
+      replyFromIp,
+    });
+    if (pending.sentAtTick.size === 0) {
+      this.pendingPings.delete(id);
+    }
+  }
+
+  // Handles both a received ICMP error's embedded original packet, and a
+  // locally-queued packet that never got ARP-resolved — either way, only
+  // acts if that packet turns out to have been a ping we originated.
+  private failPendingPingFor(
+    original: Ipv4Data,
+    reason: "time-exceeded" | "destination-unreachable",
+    replyFromIp: string,
+  ): void {
+    if (original.kind !== "icmp" || original.message.kind !== "echo-request") {
+      return;
+    }
+    const { id, sequence } = original.message;
+    const pending = this.pendingPings.get(id);
+    if (!pending || !pending.sentAtTick.has(sequence)) {
+      return;
+    }
+    pending.sentAtTick.delete(sequence);
+    this.emit("ping-failed", {
+      from: pending.from,
+      dstIp: pending.dstIp,
+      sequence,
+      reason,
+      replyFromIp,
+    });
+    if (pending.sentAtTick.size === 0) {
+      this.pendingPings.delete(id);
+    }
+  }
+
+  private expireStalePings(): void {
+    for (const [id, pending] of this.pendingPings) {
+      for (const [sequence, sentTick] of pending.sentAtTick) {
+        if (this.tickCount - sentTick < PING_TIMEOUT_TICKS) {
+          continue;
+        }
+        pending.sentAtTick.delete(sequence);
+        this.emit("ping-failed", {
+          from: pending.from,
+          dstIp: pending.dstIp,
+          sequence,
+          reason: "timeout",
+        });
+      }
+      if (pending.sentAtTick.size === 0) {
+        this.pendingPings.delete(id);
+      }
+    }
   }
 
   resolve(from: NetworkInterface, targetIp: string): void {
@@ -267,18 +457,69 @@ export class Simulation {
     inbox.push(frame);
     this.inboxes.set(device.id, inbox);
     this.emit("frame-received", { frame, device, at });
+
+    if (payload.data.kind === "icmp") {
+      this.handleIcmpAtDestination(device, at, payload, payload.data.message);
+    }
   }
 
-  private forwardIpv4(router: Device, at: NetworkInterface, frame: Frame, payload: Ipv4Payload): void {
+  private handleIcmpAtDestination(
+    device: Device,
+    at: NetworkInterface,
+    payload: Ipv4Payload,
+    message: IcmpMessage,
+  ): void {
+    switch (message.kind) {
+      case "echo-request": {
+        const reply: IcmpMessage = {
+          kind: "echo-reply",
+          id: message.id,
+          sequence: message.sequence,
+        };
+        if (device.type === "router") {
+          this.sendIcmpFromRouter(device, at.ip as string, payload.srcIp, reply);
+        } else {
+          this.sendIcmpFromHost(at, payload.srcIp, reply);
+        }
+        return;
+      }
+      case "echo-reply":
+        this.resolvePendingPing(message.id, message.sequence, payload.srcIp);
+        return;
+      case "time-exceeded":
+      case "destination-unreachable":
+        this.failPendingPingFor(message.original, message.kind, payload.srcIp);
+        return;
+    }
+  }
+
+  private forwardIpv4(
+    router: Device,
+    at: NetworkInterface,
+    frame: Frame,
+    payload: Ipv4Payload,
+  ): void {
     const ttl = payload.ttl - 1;
     if (ttl <= 0) {
       this.emit("packet-expired", { device: router, at, frame });
+      if (!this.isIcmpError(payload.data)) {
+        this.sendIcmpFromRouter(router, at.ip as string, payload.srcIp, {
+          kind: "time-exceeded",
+          original: payload.data,
+        });
+      }
       return;
     }
 
     const route = this.findRoute(router, payload.dstIp);
     if (!route) {
       this.emit("no-route", { device: router, at, frame });
+      if (!this.isIcmpError(payload.data)) {
+        this.sendIcmpFromRouter(router, at.ip as string, payload.srcIp, {
+          kind: "destination-unreachable",
+          original: payload.data,
+        });
+      }
       return;
     }
 
@@ -315,7 +556,11 @@ export class Simulation {
       }));
   }
 
-  private sendOrQueueIpv4(from: NetworkInterface, nextHopIp: string, packet: Omit<PendingPacket, "from">): void {
+  private sendOrQueueIpv4(
+    from: NetworkInterface,
+    nextHopIp: string,
+    packet: Omit<PendingPacket, "from">,
+  ): void {
     const device = this.network.getOwner(from);
     const knownMac = this.arpCaches.get(device.id)?.get(nextHopIp);
     if (knownMac) {
@@ -345,7 +590,13 @@ export class Simulation {
     this.send(packet.from, {
       srcMac: packet.from.mac,
       dstMac,
-      payload: { kind: "ipv4", srcIp: packet.srcIp, dstIp: packet.dstIp, ttl: packet.ttl, data: packet.data },
+      payload: {
+        kind: "ipv4",
+        srcIp: packet.srcIp,
+        dstIp: packet.dstIp,
+        ttl: packet.ttl,
+        data: packet.data,
+      },
     });
   }
 
@@ -363,6 +614,28 @@ export class Simulation {
           dstIp: packet.dstIp,
           data: packet.data,
         });
+
+        if (this.isIcmpError(packet.data)) {
+          continue;
+        }
+        // Did this device originate the packet itself (its own send that
+        // failed to ARP-resolve), as opposed to forwarding someone else's?
+        // A real OS reports its own unreachable destinations instantly,
+        // without ever putting a packet on the wire — sending a
+        // self-addressed ICMP packet here would need the device to
+        // ARP-resolve itself, which it can never observe (a switch never
+        // floods a frame back out its ingress port), so it would retry
+        // forever instead of failing. This applies equally to a router
+        // pinging its own directly-connected subnet, not just to hosts.
+        const isOwnPacket = queue.device.interfaces.some((iface) => iface.ip === packet.srcIp);
+        if (isOwnPacket) {
+          this.failPendingPingFor(packet.data, "destination-unreachable", packet.from.ip as string);
+        } else {
+          this.sendIcmpFromRouter(queue.device, packet.from.ip as string, packet.srcIp, {
+            kind: "destination-unreachable",
+            original: packet.data,
+          });
+        }
       }
     }
   }
