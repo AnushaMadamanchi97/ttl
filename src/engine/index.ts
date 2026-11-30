@@ -3,3 +3,4 @@ export function createEngineVersion(): string {
 }
 
 export * from "./topology";
+export * from "./simulation";
