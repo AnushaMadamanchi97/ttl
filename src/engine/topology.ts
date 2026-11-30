@@ -1,0 +1,112 @@
+export type DeviceType = "computer" | "switch" | "router";
+
+export interface NetworkInterface {
+  id: string;
+  mac: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  type: DeviceType;
+  interfaces: NetworkInterface[];
+}
+
+export interface Neighbor {
+  device: Device;
+  interface: NetworkInterface;
+}
+
+interface InterfaceEntry {
+  device: Device;
+  interface: NetworkInterface;
+}
+
+// First byte 0x02 marks a "locally administered" MAC — the same convention
+// real virtual NICs (e.g. Docker, VMs) use for generated addresses.
+function formatMac(counter: number): string {
+  const bytes = [0x02, 0x00, 0x00, (counter >> 16) & 0xff, (counter >> 8) & 0xff, counter & 0xff];
+  return bytes.map((byte) => byte.toString(16).padStart(2, "0")).join(":");
+}
+
+export class Network {
+  private devices = new Map<string, Device>();
+  private interfaces = new Map<string, InterfaceEntry>();
+  private links = new Map<string, string>();
+  private nextDeviceId = 1;
+  private nextInterfaceId = 1;
+  private nextMac = 1;
+
+  addDevice(type: DeviceType, name: string, interfaceCount = 1): Device {
+    const device: Device = {
+      id: `device-${this.nextDeviceId++}`,
+      name,
+      type,
+      interfaces: [],
+    };
+
+    for (let i = 0; i < interfaceCount; i++) {
+      const iface: NetworkInterface = {
+        id: `iface-${this.nextInterfaceId++}`,
+        mac: formatMac(this.nextMac++),
+      };
+      device.interfaces.push(iface);
+      this.interfaces.set(iface.id, { device, interface: iface });
+    }
+
+    this.devices.set(device.id, device);
+    return device;
+  }
+
+  connect(a: NetworkInterface, b: NetworkInterface): void {
+    const entryA = this.requireEntry(a);
+    const entryB = this.requireEntry(b);
+
+    if (a.id === b.id) {
+      throw new Error("Cannot connect an interface to itself");
+    }
+    if (entryA.device.id === entryB.device.id) {
+      throw new Error("Cannot connect two interfaces on the same device");
+    }
+    if (this.links.has(a.id)) {
+      throw new Error(`Interface ${a.id} is already connected`);
+    }
+    if (this.links.has(b.id)) {
+      throw new Error(`Interface ${b.id} is already connected`);
+    }
+
+    this.links.set(a.id, b.id);
+    this.links.set(b.id, a.id);
+  }
+
+  disconnect(iface: NetworkInterface): void {
+    this.requireEntry(iface);
+
+    const otherId = this.links.get(iface.id);
+    if (otherId === undefined) {
+      return;
+    }
+
+    this.links.delete(iface.id);
+    this.links.delete(otherId);
+  }
+
+  getNeighbor(iface: NetworkInterface): Neighbor | undefined {
+    this.requireEntry(iface);
+
+    const otherId = this.links.get(iface.id);
+    if (otherId === undefined) {
+      return undefined;
+    }
+
+    return this.interfaces.get(otherId);
+  }
+
+  private requireEntry(iface: NetworkInterface): InterfaceEntry {
+    const entry = this.interfaces.get(iface.id);
+    if (!entry) {
+      throw new Error(`Unknown interface ${iface.id}`);
+    }
+    return entry;
+  }
+}
