@@ -1,0 +1,53 @@
+import { describe, expect, it } from "vitest";
+import { linkEndpoints } from "../../src/ui/geometry";
+
+describe("linkEndpoints", () => {
+  it("clips a horizontal link to the left/right edges of each box", () => {
+    const { from, to } = linkEndpoints(
+      { x: 0, y: 0 },
+      { width: 40, height: 20 },
+      { x: 100, y: 0 },
+      { width: 40, height: 20 },
+    );
+
+    expect(from).toEqual({ x: 20, y: 0 });
+    expect(to).toEqual({ x: 80, y: 0 });
+  });
+
+  it("clips a vertical link to the top/bottom edges of each box", () => {
+    const { from, to } = linkEndpoints(
+      { x: 0, y: 0 },
+      { width: 40, height: 20 },
+      { x: 0, y: 100 },
+      { width: 40, height: 20 },
+    );
+
+    expect(from).toEqual({ x: 0, y: 10 });
+    expect(to).toEqual({ x: 0, y: 90 });
+  });
+
+  it("clips a diagonal link to whichever edge the line crosses first", () => {
+    // From (0,0) towards (100,10): a very shallow line, so it should exit
+    // through the box's left/right edge rather than its top/bottom edge.
+    const { from } = linkEndpoints(
+      { x: 0, y: 0 },
+      { width: 40, height: 20 },
+      { x: 100, y: 10 },
+      { width: 40, height: 20 },
+    );
+
+    expect(from.x).toBeCloseTo(20);
+    expect(from.y).toBeCloseTo(2);
+  });
+
+  it("returns the shared center when both boxes are at the same point", () => {
+    const point = { x: 5, y: 5 };
+    const { from, to } = linkEndpoints(point, { width: 40, height: 20 }, point, {
+      width: 40,
+      height: 20,
+    });
+
+    expect(from).toEqual(point);
+    expect(to).toEqual(point);
+  });
+});

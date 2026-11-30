@@ -1,0 +1,46 @@
+.network-view {
+  width: 100%;
+  max-width: 700px;
+  height: auto;
+  background: #f8f9fb;
+  border: 1px solid #d7dbe0;
+  border-radius: 8px;
+}
+
+.link-line {
+  stroke: #8a929c;
+  stroke-width: 2;
+}
+
+.device-shape {
+  stroke-width: 2;
+}
+
+.device-computer .device-shape {
+  fill: #dbe8ff;
+  stroke: #3b6fd6;
+}
+
+.device-switch .device-shape {
+  fill: #dff5e1;
+  stroke: #3f9150;
+}
+
+.device-router .device-shape {
+  fill: #ffe6d6;
+  stroke: #d6762f;
+}
+
+.device-label {
+  font-size: 12px;
+  font-family: sans-serif;
+  text-anchor: middle;
+  fill: #1f2328;
+}
+
+.device-ip {
+  font-size: 11px;
+  font-family: monospace;
+  text-anchor: middle;
+  fill: #5a6270;
+}

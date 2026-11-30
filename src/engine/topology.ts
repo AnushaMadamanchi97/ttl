@@ -45,6 +45,11 @@ export interface Neighbor {
   interface: NetworkInterface;
 }
 
+export interface Link {
+  a: NetworkInterface;
+  b: NetworkInterface;
+}
+
 interface InterfaceEntry {
   device: Device;
   interface: NetworkInterface;
@@ -153,6 +158,26 @@ export class Network {
 
   getOwner(iface: NetworkInterface): Device {
     return this.requireEntry(iface).device;
+  }
+
+  getDevices(): Device[] {
+    return [...this.devices.values()];
+  }
+
+  // Each cable is stored twice internally (once per direction, for O(1)
+  // neighbor lookup) but should surface once here.
+  getLinks(): Link[] {
+    const seen = new Set<string>();
+    const links: Link[] = [];
+    for (const [aId, bId] of this.links) {
+      if (seen.has(aId)) {
+        continue;
+      }
+      seen.add(aId);
+      seen.add(bId);
+      links.push({ a: this.interfaces.get(aId)!.interface, b: this.interfaces.get(bId)!.interface });
+    }
+    return links;
   }
 
   private requireEntry(iface: NetworkInterface): InterfaceEntry {
