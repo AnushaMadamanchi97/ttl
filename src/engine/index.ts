@@ -4,3 +4,4 @@ export function createEngineVersion(): string {
 
 export * from "./topology";
 export * from "./simulation";
+export * from "./subnet";

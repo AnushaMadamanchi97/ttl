@@ -1,4 +1,5 @@
-import type { Device, Network, NetworkInterface } from "./topology";
+import { parseCidr, type Device, type Network, type NetworkInterface } from "./topology";
+import { isSameSubnet, networkAddress } from "./subnet";
 
 export const BROADCAST_MAC = "ff:ff:ff:ff:ff:ff";
 
@@ -20,13 +21,50 @@ export interface ArpReplyPayload {
   senderIp: string;
 }
 
-export type FramePayload = TextPayload | ArpRequestPayload | ArpReplyPayload;
+export interface Ipv4Payload {
+  kind: "ipv4";
+  srcIp: string;
+  dstIp: string;
+  ttl: number;
+  data: string;
+}
+
+export type FramePayload = TextPayload | ArpRequestPayload | ArpReplyPayload | Ipv4Payload;
 
 export interface Frame {
   srcMac: string;
   dstMac: string;
   payload: FramePayload;
 }
+
+export interface RouteEntry {
+  network: string;
+  prefixLength: number;
+  iface: NetworkInterface;
+  // undefined = directly connected (the next hop IS the final destination);
+  // set = a static/default route, ARP for this IP instead of dstIp.
+  nextHopIp?: string;
+}
+
+interface PendingPacket {
+  from: NetworkInterface;
+  srcIp: string;
+  dstIp: string;
+  ttl: number;
+  data: string;
+}
+
+interface PendingQueue {
+  device: Device;
+  ip: string;
+  since: number;
+  packets: PendingPacket[];
+}
+
+// A normal ARP round trip through a couple of switches costs up to ~4 ticks
+// (2 each direction). 8 gives comfortable headroom above any legitimately
+// resolving case while staying a small, finite, fail-fast bound.
+const ARP_TIMEOUT_TICKS = 8;
 
 interface InFlightFrame {
   frame: Frame;
@@ -39,6 +77,9 @@ interface SimulationEvents {
   "frame-ignored": { frame: Frame; device: Device; at: NetworkInterface };
   "frame-dropped": { frame: Frame; from: NetworkInterface };
   "arp-learned": { device: Device; ip: string; mac: string };
+  "packet-expired": { device: Device; at: NetworkInterface; frame: Frame };
+  "no-route": { device: Device; at: NetworkInterface; frame: Frame };
+  "host-unreachable": { device: Device; ip: string; srcIp: string; dstIp: string; data: string };
 }
 
 type Listener<E extends keyof SimulationEvents> = (payload: SimulationEvents[E]) => void;
@@ -51,6 +92,9 @@ export class Simulation {
   private macTables = new Map<string, Map<string, NetworkInterface>>();
   private inboxes = new Map<string, Frame[]>();
   private arpCaches = new Map<string, Map<string, string>>();
+  private staticRoutes = new Map<string, RouteEntry[]>();
+  private pendingQueues = new Map<string, PendingQueue>();
+  private tickCount = 0;
   private listeners: Partial<Record<keyof SimulationEvents, AnyListener[]>> = {};
 
   constructor(private network: Network) {}
@@ -70,6 +114,9 @@ export class Simulation {
   }
 
   tick(): void {
+    this.tickCount++;
+    this.expireStalePendingQueues();
+
     const toDeliver = this.inFlight;
     this.inFlight = [];
 
@@ -93,6 +140,39 @@ export class Simulation {
 
   getArpCache(device: Device): ReadonlyMap<string, string> | undefined {
     return this.arpCaches.get(device.id);
+  }
+
+  getRoutingTable(router: Device): RouteEntry[] {
+    return [...this.getConnectedRoutes(router), ...(this.staticRoutes.get(router.id) ?? [])];
+  }
+
+  addRoute(router: Device, cidr: string, nextHopIp: string): void {
+    const { ip, prefixLength } = parseCidr(cidr);
+    const network = networkAddress(ip, prefixLength);
+
+    const viaRoute = this.getConnectedRoutes(router).find(
+      (route) => networkAddress(nextHopIp, route.prefixLength) === route.network,
+    );
+    if (!viaRoute) {
+      throw new Error(`Router has no directly-connected interface that can reach next hop ${nextHopIp}`);
+    }
+
+    const routes = this.staticRoutes.get(router.id) ?? [];
+    routes.push({ network, prefixLength, iface: viaRoute.iface, nextHopIp });
+    this.staticRoutes.set(router.id, routes);
+  }
+
+  sendIp(from: NetworkInterface, dstIp: string, data: string, ttl = 64): void {
+    if (from.ip === undefined || from.prefixLength === undefined) {
+      throw new Error(`Interface ${from.id} has no IP configuration`);
+    }
+
+    const nextHopIp = isSameSubnet(from.ip, dstIp, from.prefixLength) ? dstIp : from.gateway;
+    if (nextHopIp === undefined) {
+      throw new Error(`Interface ${from.id} has no default gateway for off-subnet traffic`);
+    }
+
+    this.sendOrQueueIpv4(from, nextHopIp, { srcIp: from.ip, dstIp, ttl, data });
   }
 
   resolve(from: NetworkInterface, targetIp: string): void {
@@ -156,13 +236,139 @@ export class Simulation {
       return;
     }
 
-    // arp-reply: accepted unconditionally, even if this device never asked.
-    // This is the real weakness ARP spoofing exploits — intentional here,
-    // and not something to "fix" with a pending-request check.
-    const cache = this.arpCaches.get(device.id) ?? new Map<string, string>();
-    cache.set(payload.senderIp, payload.senderMac);
-    this.arpCaches.set(device.id, cache);
-    this.emit("arp-learned", { device, ip: payload.senderIp, mac: payload.senderMac });
+    if (payload.kind === "arp-reply") {
+      // Accepted unconditionally, even if this device never asked. This is
+      // the real weakness ARP spoofing exploits — intentional here, and not
+      // something to "fix" with a pending-request check.
+      const cache = this.arpCaches.get(device.id) ?? new Map<string, string>();
+      cache.set(payload.senderIp, payload.senderMac);
+      this.arpCaches.set(device.id, cache);
+      this.emit("arp-learned", { device, ip: payload.senderIp, mac: payload.senderMac });
+
+      const key = this.queueKey(device.id, payload.senderIp);
+      const queue = this.pendingQueues.get(key);
+      if (queue) {
+        this.pendingQueues.delete(key);
+        queue.packets.forEach((packet) => this.sendIpv4Frame(packet, payload.senderMac));
+      }
+      return;
+    }
+
+    // payload.kind === "ipv4"
+    const ownsDestination = device.interfaces.some((iface) => iface.ip === payload.dstIp);
+    if (device.type === "router" && !ownsDestination) {
+      this.forwardIpv4(device, at, frame, payload);
+      return;
+    }
+
+    // Final destination: a computer, or a router receiving a packet
+    // addressed to one of its own interface IPs — keep it, don't forward.
+    const inbox = this.inboxes.get(device.id) ?? [];
+    inbox.push(frame);
+    this.inboxes.set(device.id, inbox);
+    this.emit("frame-received", { frame, device, at });
+  }
+
+  private forwardIpv4(router: Device, at: NetworkInterface, frame: Frame, payload: Ipv4Payload): void {
+    const ttl = payload.ttl - 1;
+    if (ttl <= 0) {
+      this.emit("packet-expired", { device: router, at, frame });
+      return;
+    }
+
+    const route = this.findRoute(router, payload.dstIp);
+    if (!route) {
+      this.emit("no-route", { device: router, at, frame });
+      return;
+    }
+
+    // A connected route's next hop IS the final destination (it's on that
+    // interface's wire); a static/default route's next hop is whatever was
+    // configured in addRoute.
+    const nextHopIp = route.nextHopIp ?? payload.dstIp;
+    this.sendOrQueueIpv4(route.iface, nextHopIp, {
+      srcIp: payload.srcIp,
+      dstIp: payload.dstIp,
+      ttl,
+      data: payload.data,
+    });
+  }
+
+  private findRoute(router: Device, dstIp: string): RouteEntry | undefined {
+    const matches = this.getRoutingTable(router).filter(
+      (route) => networkAddress(dstIp, route.prefixLength) === route.network,
+    );
+    if (matches.length === 0) {
+      return undefined;
+    }
+    // Longest-prefix match: the most specific route wins.
+    return matches.reduce((best, route) => (route.prefixLength > best.prefixLength ? route : best));
+  }
+
+  private getConnectedRoutes(router: Device): RouteEntry[] {
+    return router.interfaces
+      .filter((iface) => iface.ip !== undefined && iface.prefixLength !== undefined)
+      .map((iface) => ({
+        network: networkAddress(iface.ip as string, iface.prefixLength as number),
+        prefixLength: iface.prefixLength as number,
+        iface,
+      }));
+  }
+
+  private sendOrQueueIpv4(from: NetworkInterface, nextHopIp: string, packet: Omit<PendingPacket, "from">): void {
+    const device = this.network.getOwner(from);
+    const knownMac = this.arpCaches.get(device.id)?.get(nextHopIp);
+    if (knownMac) {
+      this.sendIpv4Frame({ from, ...packet }, knownMac);
+      return;
+    }
+
+    const key = this.queueKey(device.id, nextHopIp);
+    const queue = this.pendingQueues.get(key);
+    if (queue) {
+      queue.packets.push({ from, ...packet });
+      return;
+    }
+
+    this.pendingQueues.set(key, {
+      device,
+      ip: nextHopIp,
+      since: this.tickCount,
+      packets: [{ from, ...packet }],
+    });
+    // Only the first packet queued for a given device+ip triggers an ARP
+    // request; anything queued behind it rides along on the same resolution.
+    this.resolve(from, nextHopIp);
+  }
+
+  private sendIpv4Frame(packet: PendingPacket, dstMac: string): void {
+    this.send(packet.from, {
+      srcMac: packet.from.mac,
+      dstMac,
+      payload: { kind: "ipv4", srcIp: packet.srcIp, dstIp: packet.dstIp, ttl: packet.ttl, data: packet.data },
+    });
+  }
+
+  private expireStalePendingQueues(): void {
+    for (const [key, queue] of this.pendingQueues) {
+      if (this.tickCount - queue.since < ARP_TIMEOUT_TICKS) {
+        continue;
+      }
+      this.pendingQueues.delete(key);
+      for (const packet of queue.packets) {
+        this.emit("host-unreachable", {
+          device: queue.device,
+          ip: queue.ip,
+          srcIp: packet.srcIp,
+          dstIp: packet.dstIp,
+          data: packet.data,
+        });
+      }
+    }
+  }
+
+  private queueKey(deviceId: string, ip: string): string {
+    return `${deviceId}:${ip}`;
   }
 
   private deliverToSwitch(device: Device, at: NetworkInterface, frame: Frame): void {

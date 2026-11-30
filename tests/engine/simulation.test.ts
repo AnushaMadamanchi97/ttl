@@ -2,6 +2,66 @@ import { describe, expect, it } from "vitest";
 import { Network } from "../../src/engine/topology";
 import { BROADCAST_MAC, Simulation, type Frame } from "../../src/engine/simulation";
 
+// Run enough ticks to settle any flow in these tests regardless of how many
+// switch hops or ARP round trips it takes, without counting them by hand.
+function settle(sim: Simulation, ticks = 15): void {
+  for (let i = 0; i < ticks; i++) {
+    sim.tick();
+  }
+}
+
+function ipNetwork() {
+  const network = new Network();
+  const sw = network.addDevice("switch", "SW1", 3);
+  const router = network.addDevice("router", "R1", 2);
+  const pcA = network.addDevice("computer", "A");
+  const pcA2 = network.addDevice("computer", "A2");
+  const pcB = network.addDevice("computer", "B");
+
+  network.connect(sw.interfaces[0], pcA.interfaces[0]);
+  network.connect(sw.interfaces[1], pcA2.interfaces[0]);
+  network.connect(sw.interfaces[2], router.interfaces[0]);
+  network.connect(router.interfaces[1], pcB.interfaces[0]);
+
+  network.setIpAddress(router.interfaces[0], "10.0.0.1/24");
+  network.setIpAddress(router.interfaces[1], "10.0.1.1/24");
+
+  network.setIpAddress(pcA.interfaces[0], "10.0.0.10/24");
+  network.setDefaultGateway(pcA.interfaces[0], "10.0.0.1");
+
+  network.setIpAddress(pcA2.interfaces[0], "10.0.0.20/24");
+  network.setDefaultGateway(pcA2.interfaces[0], "10.0.0.1");
+
+  network.setIpAddress(pcB.interfaces[0], "10.0.1.10/24");
+  network.setDefaultGateway(pcB.interfaces[0], "10.0.1.1");
+
+  return { network, sw, router, pcA, pcA2, pcB };
+}
+
+function staticRouteNetwork() {
+  const network = new Network();
+  const router = network.addDevice("router", "R1", 3);
+  const pcA = network.addDevice("computer", "A");
+  const d1 = network.addDevice("computer", "D1");
+  const d2 = network.addDevice("computer", "D2");
+
+  network.connect(router.interfaces[0], pcA.interfaces[0]);
+  network.connect(router.interfaces[1], d1.interfaces[0]);
+  network.connect(router.interfaces[2], d2.interfaces[0]);
+
+  network.setIpAddress(router.interfaces[0], "10.0.0.1/24");
+  network.setIpAddress(router.interfaces[1], "10.0.9.1/30");
+  network.setIpAddress(router.interfaces[2], "10.0.8.1/30");
+
+  network.setIpAddress(pcA.interfaces[0], "10.0.0.10/24");
+  network.setDefaultGateway(pcA.interfaces[0], "10.0.0.1");
+
+  network.setIpAddress(d1.interfaces[0], "10.0.9.2/30");
+  network.setIpAddress(d2.interfaces[0], "10.0.8.2/30");
+
+  return { network, router, pcA, d1, d2 };
+}
+
 function arpNetwork() {
   const network = new Network();
   const sw = network.addDevice("switch", "SW1", 3);
@@ -11,9 +71,9 @@ function arpNetwork() {
   network.connect(sw.interfaces[0], pcA.interfaces[0]);
   network.connect(sw.interfaces[1], pcB.interfaces[0]);
   network.connect(sw.interfaces[2], pcC.interfaces[0]);
-  network.setIpAddress(pcA.interfaces[0], "10.0.0.1");
-  network.setIpAddress(pcB.interfaces[0], "10.0.0.2");
-  network.setIpAddress(pcC.interfaces[0], "10.0.0.3");
+  network.setIpAddress(pcA.interfaces[0], "10.0.0.1/24");
+  network.setIpAddress(pcB.interfaces[0], "10.0.0.2/24");
+  network.setIpAddress(pcC.interfaces[0], "10.0.0.3/24");
   return { network, pcA, pcB, pcC };
 }
 
@@ -313,12 +373,14 @@ describe("ARP", () => {
     expect(sim.getArpCache(pcA)?.get("10.0.0.99")).toBeUndefined();
   });
 
-  it("rejects invalid IPv4 addresses", () => {
+  it("rejects invalid IPv4 CIDR addresses", () => {
     const network = new Network();
     const pcA = network.addDevice("computer", "A");
 
-    expect(() => network.setIpAddress(pcA.interfaces[0], "999.1.1.1")).toThrow();
-    expect(() => network.setIpAddress(pcA.interfaces[0], "abc")).toThrow();
+    expect(() => network.setIpAddress(pcA.interfaces[0], "999.1.1.1/24")).toThrow(); // bad octet
+    expect(() => network.setIpAddress(pcA.interfaces[0], "abc/24")).toThrow(); // not an IP
+    expect(() => network.setIpAddress(pcA.interfaces[0], "10.0.0.1")).toThrow(); // missing prefix
+    expect(() => network.setIpAddress(pcA.interfaces[0], "10.0.0.1/33")).toThrow(); // prefix out of range
   });
 
   it("accepts an unsolicited ARP reply into the cache (spoofing-shaped, intentional)", () => {
@@ -338,5 +400,214 @@ describe("ARP", () => {
     sim.tick(); // switch -> A
 
     expect(sim.getArpCache(pcA)?.get("10.0.0.2")).toBe(pcC.interfaces[0].mac);
+  });
+});
+
+describe("IP routing", () => {
+  it("skips the router entirely for same-subnet delivery", () => {
+    const { network, router, pcA, pcA2 } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const sentFrom: string[] = [];
+    sim.on("frame-sent", (payload) => sentFrom.push(payload.from.id));
+
+    sim.sendIp(pcA.interfaces[0], pcA2.interfaces[0].ip as string, "hi");
+    settle(sim);
+
+    expect(sim.getInbox(pcA2)).toHaveLength(1);
+    expect(sentFrom).not.toContain(router.interfaces[0].id);
+    expect(sentFrom).not.toContain(router.interfaces[1].id);
+  });
+
+  it("goes via the router for cross-subnet delivery", () => {
+    const { network, pcA, pcB } = ipNetwork();
+    const sim = new Simulation(network);
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hello");
+    settle(sim);
+
+    const inbox = sim.getInbox(pcB);
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0].payload).toMatchObject({ kind: "ipv4", data: "hello" });
+  });
+
+  it("drops the TTL by exactly 1 passing through one router", () => {
+    const { network, pcA, pcB } = ipNetwork();
+    const sim = new Simulation(network);
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi", 10);
+    settle(sim);
+
+    const [frame] = sim.getInbox(pcB);
+    expect(frame.payload).toMatchObject({ kind: "ipv4", ttl: 9 });
+  });
+
+  it("expires a ttl: 1 packet at the router instead of delivering it", () => {
+    const { network, router, pcA, pcB } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const expired: Frame[] = [];
+    sim.on("packet-expired", (payload) => expired.push(payload.frame));
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi", 1);
+    settle(sim);
+
+    expect(expired).toHaveLength(1);
+    expect(sim.getInbox(pcB)).toEqual([]);
+    expect(sim.getInbox(router)).toEqual([]);
+  });
+
+  it("changes frame MACs at each hop but never the packet's srcIp/dstIp", () => {
+    const { network, router, pcA, pcB } = ipNetwork();
+    const sim = new Simulation(network);
+
+    // Keyed by MAC pair, not just collected: the switch relays the A->router
+    // hop onward unchanged, so it shows up as a second "frame-sent" with the
+    // same src/dst MACs — only a genuinely new MAC pair means a new hop.
+    const hopsByMacPair = new Map<string, Frame>();
+    sim.on("frame-sent", (payload) => {
+      if (payload.frame.payload.kind === "ipv4") {
+        hopsByMacPair.set(`${payload.frame.srcMac}->${payload.frame.dstMac}`, payload.frame);
+      }
+    });
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi");
+    settle(sim);
+
+    const hops = [...hopsByMacPair.values()];
+    expect(hops).toHaveLength(2);
+
+    const toRouter = hops.find((frame) => frame.dstMac === router.interfaces[0].mac);
+    const toB = hops.find((frame) => frame.dstMac === pcB.interfaces[0].mac);
+    expect(toRouter?.srcMac).toBe(pcA.interfaces[0].mac);
+    expect(toB?.srcMac).toBe(router.interfaces[1].mac);
+
+    for (const frame of hops) {
+      expect(frame.payload).toMatchObject({
+        srcIp: pcA.interfaces[0].ip,
+        dstIp: pcB.interfaces[0].ip,
+      });
+    }
+  });
+
+  it("drops a packet with no matching route", () => {
+    const { network, pcA } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const noRoute: Frame[] = [];
+    sim.on("no-route", (payload) => noRoute.push(payload.frame));
+
+    sim.sendIp(pcA.interfaces[0], "203.0.113.5", "lost");
+    settle(sim);
+
+    expect(noRoute).toHaveLength(1);
+  });
+
+  it("includes directly-connected networks in a router's routing table", () => {
+    const { network, router } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const table = sim.getRoutingTable(router);
+    expect(table).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ network: "10.0.0.0", prefixLength: 24 }),
+        expect.objectContaining({ network: "10.0.1.0", prefixLength: 24 }),
+      ]),
+    );
+  });
+
+  it("ARPs for a static route's configured next hop, not the packet's final destination", () => {
+    const { network, router, pcA, d1 } = staticRouteNetwork();
+    const sim = new Simulation(network);
+    sim.addRoute(router, "10.0.5.0/24", d1.interfaces[0].ip as string);
+
+    const arpTargets: string[] = [];
+    sim.on("frame-sent", (payload) => {
+      if (payload.frame.payload.kind === "arp-request") {
+        arpTargets.push(payload.frame.payload.targetIp);
+      }
+    });
+
+    sim.sendIp(pcA.interfaces[0], "10.0.5.7", "x");
+    settle(sim);
+
+    expect(arpTargets).toContain(d1.interfaces[0].ip);
+    expect(arpTargets).not.toContain("10.0.5.7");
+  });
+
+  it("prefers a more specific static route over the default route (longest-prefix match)", () => {
+    const { network, router, pcA, d1, d2 } = staticRouteNetwork();
+    const sim = new Simulation(network);
+    sim.addRoute(router, "0.0.0.0/0", d1.interfaces[0].ip as string);
+    sim.addRoute(router, "10.0.5.0/24", d2.interfaces[0].ip as string);
+
+    const arpTargets: string[] = [];
+    sim.on("frame-sent", (payload) => {
+      if (payload.frame.payload.kind === "arp-request") {
+        arpTargets.push(payload.frame.payload.targetIp);
+      }
+    });
+
+    sim.sendIp(pcA.interfaces[0], "10.0.5.7", "x");
+    settle(sim);
+
+    expect(arpTargets).toContain(d2.interfaces[0].ip);
+    expect(arpTargets).not.toContain(d1.interfaces[0].ip);
+  });
+
+  it("times out and emits host-unreachable when ARP never resolves", () => {
+    const { network, pcA } = ipNetwork();
+    const sim = new Simulation(network);
+
+    const unreachable: { ip: string }[] = [];
+    sim.on("host-unreachable", (payload) => unreachable.push({ ip: payload.ip }));
+
+    sim.sendIp(pcA.interfaces[0], "10.0.0.99", "ghost"); // nobody owns this address
+    settle(sim, 12);
+
+    expect(unreachable).toEqual([{ ip: "10.0.0.99" }]);
+  });
+
+  it("lets a router keep a packet addressed to one of its own interface IPs", () => {
+    const { network, router, pcA } = ipNetwork();
+    const sim = new Simulation(network);
+
+    sim.sendIp(pcA.interfaces[0], router.interfaces[0].ip as string, "for-you");
+    settle(sim);
+
+    expect(sim.getInbox(router)).toHaveLength(1);
+  });
+
+  it("delivers A -> R1 -> R2 -> B with the TTL dropped by exactly 2", () => {
+    const network = new Network();
+    const r1 = network.addDevice("router", "R1", 2);
+    const r2 = network.addDevice("router", "R2", 2);
+    const pcA = network.addDevice("computer", "A");
+    const pcB = network.addDevice("computer", "B");
+
+    network.connect(r1.interfaces[0], pcA.interfaces[0]);
+    network.connect(r1.interfaces[1], r2.interfaces[0]);
+    network.connect(r2.interfaces[1], pcB.interfaces[0]);
+
+    network.setIpAddress(r1.interfaces[0], "10.0.0.1/24");
+    network.setIpAddress(r1.interfaces[1], "10.0.2.1/30");
+    network.setIpAddress(r2.interfaces[0], "10.0.2.2/30");
+    network.setIpAddress(r2.interfaces[1], "10.0.1.1/24");
+
+    network.setIpAddress(pcA.interfaces[0], "10.0.0.10/24");
+    network.setDefaultGateway(pcA.interfaces[0], "10.0.0.1");
+    network.setIpAddress(pcB.interfaces[0], "10.0.1.10/24");
+    network.setDefaultGateway(pcB.interfaces[0], "10.0.1.1");
+
+    const sim = new Simulation(network);
+    // R1 has no connected route to B's subnet — it only knows how to reach
+    // it via R2. R2 reaches B directly through its own connected route.
+    sim.addRoute(r1, "10.0.1.0/24", r2.interfaces[0].ip as string);
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi", 10);
+    settle(sim, 20);
+
+    const [frame] = sim.getInbox(pcB);
+    expect(frame.payload).toMatchObject({ kind: "ipv4", ttl: 8 });
   });
 });

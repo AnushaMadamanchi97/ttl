@@ -4,6 +4,8 @@ export interface NetworkInterface {
   id: string;
   mac: string;
   ip?: string;
+  prefixLength?: number;
+  gateway?: string;
 }
 
 function isValidIpv4(ip: string): boolean {
@@ -12,6 +14,23 @@ function isValidIpv4(ip: string): boolean {
     return false;
   }
   return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+// Exported so Simulation's addRoute (static routes) can parse a route's
+// CIDR the same way an interface's own address is parsed.
+export function parseCidr(cidr: string): { ip: string; prefixLength: number } {
+  const [ip, prefixText] = cidr.split("/");
+  if (ip === undefined || prefixText === undefined || !isValidIpv4(ip)) {
+    throw new Error(`Invalid IPv4 CIDR address: ${cidr}`);
+  }
+  if (!/^\d{1,2}$/.test(prefixText)) {
+    throw new Error(`Invalid IPv4 CIDR address: ${cidr}`);
+  }
+  const prefixLength = Number(prefixText);
+  if (prefixLength > 32) {
+    throw new Error(`Invalid IPv4 CIDR address: ${cidr}`);
+  }
+  return { ip, prefixLength };
 }
 
 export interface Device {
@@ -111,15 +130,25 @@ export class Network {
     return this.interfaces.get(otherId);
   }
 
-  setIpAddress(iface: NetworkInterface, ip: string): void {
+  setIpAddress(iface: NetworkInterface, cidr: string): void {
     const entry = this.requireEntry(iface);
     if (entry.device.type === "switch") {
       throw new Error("Switches don't have IP addresses");
     }
-    if (!isValidIpv4(ip)) {
-      throw new Error(`Invalid IPv4 address: ${ip}`);
-    }
+    const { ip, prefixLength } = parseCidr(cidr);
     iface.ip = ip;
+    iface.prefixLength = prefixLength;
+  }
+
+  setDefaultGateway(iface: NetworkInterface, gatewayIp: string): void {
+    const entry = this.requireEntry(iface);
+    if (entry.device.type !== "computer") {
+      throw new Error("Only computers have a default gateway in this simulation");
+    }
+    if (!isValidIpv4(gatewayIp)) {
+      throw new Error(`Invalid IPv4 address: ${gatewayIp}`);
+    }
+    iface.gateway = gatewayIp;
   }
 
   getOwner(iface: NetworkInterface): Device {
