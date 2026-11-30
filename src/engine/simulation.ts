@@ -2,10 +2,30 @@ import type { Device, Network, NetworkInterface } from "./topology";
 
 export const BROADCAST_MAC = "ff:ff:ff:ff:ff:ff";
 
+export interface TextPayload {
+  kind: "text";
+  text: string;
+}
+
+export interface ArpRequestPayload {
+  kind: "arp-request";
+  senderMac: string;
+  senderIp: string;
+  targetIp: string;
+}
+
+export interface ArpReplyPayload {
+  kind: "arp-reply";
+  senderMac: string;
+  senderIp: string;
+}
+
+export type FramePayload = TextPayload | ArpRequestPayload | ArpReplyPayload;
+
 export interface Frame {
   srcMac: string;
   dstMac: string;
-  payload: string;
+  payload: FramePayload;
 }
 
 interface InFlightFrame {
@@ -18,6 +38,7 @@ interface SimulationEvents {
   "frame-received": { frame: Frame; device: Device; at: NetworkInterface };
   "frame-ignored": { frame: Frame; device: Device; at: NetworkInterface };
   "frame-dropped": { frame: Frame; from: NetworkInterface };
+  "arp-learned": { device: Device; ip: string; mac: string };
 }
 
 type Listener<E extends keyof SimulationEvents> = (payload: SimulationEvents[E]) => void;
@@ -29,6 +50,7 @@ export class Simulation {
   private inFlight: InFlightFrame[] = [];
   private macTables = new Map<string, Map<string, NetworkInterface>>();
   private inboxes = new Map<string, Frame[]>();
+  private arpCaches = new Map<string, Map<string, string>>();
   private listeners: Partial<Record<keyof SimulationEvents, AnyListener[]>> = {};
 
   constructor(private network: Network) {}
@@ -69,6 +91,26 @@ export class Simulation {
     return this.macTables.get(device.id);
   }
 
+  getArpCache(device: Device): ReadonlyMap<string, string> | undefined {
+    return this.arpCaches.get(device.id);
+  }
+
+  resolve(from: NetworkInterface, targetIp: string): void {
+    const device = this.network.getOwner(from);
+    if (this.arpCaches.get(device.id)?.has(targetIp)) {
+      return;
+    }
+    if (from.ip === undefined) {
+      throw new Error(`Interface ${from.id} has no IP address assigned`);
+    }
+
+    this.send(from, {
+      srcMac: from.mac,
+      dstMac: BROADCAST_MAC,
+      payload: { kind: "arp-request", senderMac: from.mac, senderIp: from.ip, targetIp },
+    });
+  }
+
   on<E extends keyof SimulationEvents>(event: E, listener: Listener<E>): void {
     const list = (this.listeners[event] as AnyListener[] | undefined) ?? [];
     list.push(listener as unknown as AnyListener);
@@ -85,16 +127,42 @@ export class Simulation {
       return;
     }
 
-    // Computers and routers alike: this slice has no IP/L3 behavior, so a
-    // router just listens for its own MAC like any other host.
-    if (frame.dstMac === at.mac || frame.dstMac === BROADCAST_MAC) {
+    // Computers and routers alike: this slice has no IP routing behavior, so
+    // a router just listens for its own MAC like any other host.
+    if (frame.dstMac !== at.mac && frame.dstMac !== BROADCAST_MAC) {
+      this.emit("frame-ignored", { frame, device, at });
+      return;
+    }
+
+    const { payload } = frame;
+    if (payload.kind === "text") {
       const inbox = this.inboxes.get(device.id) ?? [];
       inbox.push(frame);
       this.inboxes.set(device.id, inbox);
       this.emit("frame-received", { frame, device, at });
-    } else {
-      this.emit("frame-ignored", { frame, device, at });
+      return;
     }
+
+    if (payload.kind === "arp-request") {
+      // Every host on the segment sees a broadcast ARP request; only the one
+      // whose IP matches replies. A non-match is normal, not a drop.
+      if (payload.targetIp === at.ip) {
+        this.send(at, {
+          srcMac: at.mac,
+          dstMac: payload.senderMac,
+          payload: { kind: "arp-reply", senderMac: at.mac, senderIp: at.ip },
+        });
+      }
+      return;
+    }
+
+    // arp-reply: accepted unconditionally, even if this device never asked.
+    // This is the real weakness ARP spoofing exploits — intentional here,
+    // and not something to "fix" with a pending-request check.
+    const cache = this.arpCaches.get(device.id) ?? new Map<string, string>();
+    cache.set(payload.senderIp, payload.senderMac);
+    this.arpCaches.set(device.id, cache);
+    this.emit("arp-learned", { device, ip: payload.senderIp, mac: payload.senderMac });
   }
 
   private deliverToSwitch(device: Device, at: NetworkInterface, frame: Frame): void {

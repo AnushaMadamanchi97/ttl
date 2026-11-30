@@ -3,6 +3,15 @@ export type DeviceType = "computer" | "switch" | "router";
 export interface NetworkInterface {
   id: string;
   mac: string;
+  ip?: string;
+}
+
+function isValidIpv4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) {
+    return false;
+  }
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
 }
 
 export interface Device {
@@ -100,6 +109,21 @@ export class Network {
     }
 
     return this.interfaces.get(otherId);
+  }
+
+  setIpAddress(iface: NetworkInterface, ip: string): void {
+    const entry = this.requireEntry(iface);
+    if (entry.device.type === "switch") {
+      throw new Error("Switches don't have IP addresses");
+    }
+    if (!isValidIpv4(ip)) {
+      throw new Error(`Invalid IPv4 address: ${ip}`);
+    }
+    iface.ip = ip;
+  }
+
+  getOwner(iface: NetworkInterface): Device {
+    return this.requireEntry(iface).device;
   }
 
   private requireEntry(iface: NetworkInterface): InterfaceEntry {
