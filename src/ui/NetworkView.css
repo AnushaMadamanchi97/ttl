@@ -44,3 +44,24 @@
   text-anchor: middle;
   fill: #5a6270;
 }
+
+.packet-dot {
+  stroke: #1f2328;
+  stroke-width: 1;
+}
+
+.packet-arp {
+  fill: #c23b8a;
+}
+
+.packet-text {
+  fill: #3b6fd6;
+}
+
+.packet-icmp {
+  fill: #2fa36b;
+}
+
+.packet-dot-dropped {
+  fill: #d6392f;
+}

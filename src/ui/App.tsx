@@ -1,13 +1,37 @@
 import { useSimulation } from "./useSimulation";
 import { NetworkView } from "./NetworkView";
+import { TimeControls } from "./TimeControls";
 
 export function App() {
-  const { devices, links, positions } = useSimulation();
+  const {
+    devices,
+    links,
+    positions,
+    packets,
+    isPlaying,
+    speed,
+    play,
+    pause,
+    step,
+    setSpeed,
+    pingPcCFromPcA,
+  } = useSimulation();
 
   return (
     <main>
       <h1>TTL: Time To Learn</h1>
-      <NetworkView devices={devices} links={links} positions={positions} />
+      <TimeControls
+        isPlaying={isPlaying}
+        speed={speed}
+        onPlay={play}
+        onPause={pause}
+        onStep={step}
+        onSpeedChange={setSpeed}
+      />
+      <button type="button" onClick={pingPcCFromPcA}>
+        Ping PC-C from PC-A
+      </button>
+      <NetworkView devices={devices} links={links} positions={positions} packets={packets} />
     </main>
   );
 }

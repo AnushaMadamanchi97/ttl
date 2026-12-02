@@ -1,18 +1,21 @@
 import type { Device } from "../engine/topology";
 import { DeviceNode } from "./DeviceNode";
 import { LinkLine } from "./LinkLine";
+import { PacketDot } from "./PacketDot";
 import { linkEndpoints, type Point } from "./geometry";
 import { DEVICE_SIZES } from "./deviceVisuals";
 import type { DeviceLink } from "./useSimulation";
+import type { PacketView } from "./usePacketAnimation";
 import "./NetworkView.css";
 
 interface NetworkViewProps {
   devices: Device[];
   links: DeviceLink[];
   positions: Map<string, Point>;
+  packets: PacketView[];
 }
 
-export function NetworkView({ devices, links, positions }: NetworkViewProps) {
+export function NetworkView({ devices, links, positions, packets }: NetworkViewProps) {
   return (
     <svg className="network-view" viewBox="0 0 700 400" role="img" aria-label="Network diagram">
       <g className="links">
@@ -39,6 +42,11 @@ export function NetworkView({ devices, links, positions }: NetworkViewProps) {
           }
           return <DeviceNode key={device.id} device={device} position={position} />;
         })}
+      </g>
+      <g className="packets">
+        {packets.map((packet) => (
+          <PacketDot key={packet.id} point={packet.point} kind={packet.kind} dropped={packet.dropped} />
+        ))}
       </g>
     </svg>
   );
