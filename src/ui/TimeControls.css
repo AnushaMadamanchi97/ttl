@@ -1,8 +1,14 @@
-.time-controls {
+.controls-row {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
+}
+
+.time-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-family: sans-serif;
   font-size: 14px;
 }

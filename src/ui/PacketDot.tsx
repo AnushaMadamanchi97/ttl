@@ -13,7 +13,7 @@ export function PacketDot({ point, kind, dropped }: PacketDotProps) {
       className={`packet-dot packet-${kind}${dropped ? " packet-dot-dropped" : ""}`}
       cx={point.x}
       cy={point.y}
-      r={5}
+      r={7}
     />
   );
 }
