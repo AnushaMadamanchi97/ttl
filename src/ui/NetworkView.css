@@ -12,6 +12,18 @@
   stroke-width: 2;
 }
 
+.device {
+  cursor: grab;
+  /* Dragging shouldn't trigger text selection (the label/IP <text>
+     elements) or mobile browsers' default touch gestures (scroll/zoom). */
+  user-select: none;
+  touch-action: none;
+}
+
+.device-dragging {
+  cursor: grabbing;
+}
+
 .device-shape {
   stroke-width: 2;
 }

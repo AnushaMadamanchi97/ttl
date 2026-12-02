@@ -21,7 +21,7 @@ export function useSimulation() {
     const network = createDemoNetwork();
     return { network, simulation: new Simulation(network) };
   });
-  const [positions] = useState<Map<string, Point>>(() =>
+  const [positions, setPositions] = useState<Map<string, Point>>(() =>
     createDemoLayout(demo.network.getDevices()),
   );
 
@@ -56,6 +56,17 @@ export function useSimulation() {
     demo.simulation.ping(pcA.interfaces[0], dstIp);
   }, [devices, demo.simulation]);
 
+  // Replaces the whole Map (never mutates in place) so React's Object.is
+  // identity check sees a new reference and re-renders; positions.set(...)
+  // followed by setPositions(positions) would be a no-op to React.
+  const movePosition = useCallback((deviceId: string, point: Point) => {
+    setPositions((prev) => {
+      const next = new Map(prev);
+      next.set(deviceId, point);
+      return next;
+    });
+  }, []);
+
   const { packets } = usePacketAnimation(demo.simulation, demo.network, positions, TICK_INTERVAL_MS[speed]);
 
   return {
@@ -72,5 +83,6 @@ export function useSimulation() {
     step,
     setSpeed,
     pingPcCFromPcA,
+    movePosition,
   };
 }

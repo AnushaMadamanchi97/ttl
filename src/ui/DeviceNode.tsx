@@ -1,3 +1,4 @@
+import type { PointerEvent } from "react";
 import type { Device } from "../engine/topology";
 import type { Point } from "./geometry";
 import { DEVICE_SIZES } from "./deviceVisuals";
@@ -5,16 +6,31 @@ import { DEVICE_SIZES } from "./deviceVisuals";
 interface DeviceNodeProps {
   device: Device;
   position: Point;
+  isDragging: boolean;
+  onPointerDown: (event: PointerEvent<SVGGElement>) => void;
+  onPointerMove: (event: PointerEvent<SVGGElement>) => void;
+  onPointerUp: (event: PointerEvent<SVGGElement>) => void;
 }
 
-export function DeviceNode({ device, position }: DeviceNodeProps) {
+export function DeviceNode({
+  device,
+  position,
+  isDragging,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+}: DeviceNodeProps) {
   const { width, height } = DEVICE_SIZES[device.type];
   const ip = device.type === "computer" ? device.interfaces[0]?.ip : undefined;
 
   return (
     <g
-      className={`device device-${device.type}`}
+      className={`device device-${device.type}${isDragging ? " device-dragging" : ""}`}
       transform={`translate(${position.x}, ${position.y})`}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
     >
       {device.type === "router" ? (
         <polygon

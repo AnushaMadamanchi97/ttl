@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lerp, linkEndpoints } from "../../src/ui/geometry";
+import { clampToBounds, lerp, linkEndpoints } from "../../src/ui/geometry";
 
 describe("linkEndpoints", () => {
   it("clips a horizontal link to the left/right edges of each box", () => {
@@ -74,5 +74,34 @@ describe("lerp", () => {
 
   it("clamps t above 1 to `to`", () => {
     expect(lerp(from, to, 1.4)).toEqual(to);
+  });
+});
+
+describe("clampToBounds", () => {
+  const size = { width: 40, height: 20 };
+  const bounds = { width: 700, height: 400 };
+
+  it("returns the point unchanged when the box is fully within bounds", () => {
+    expect(clampToBounds({ x: 350, y: 200 }, size, bounds)).toEqual({ x: 350, y: 200 });
+  });
+
+  it("clamps the left edge so the box doesn't cross x=0", () => {
+    expect(clampToBounds({ x: 5, y: 200 }, size, bounds)).toEqual({ x: 20, y: 200 });
+  });
+
+  it("clamps the right edge so the box doesn't cross x=bounds.width", () => {
+    expect(clampToBounds({ x: 690, y: 200 }, size, bounds)).toEqual({ x: 680, y: 200 });
+  });
+
+  it("clamps the top edge so the box doesn't cross y=0", () => {
+    expect(clampToBounds({ x: 350, y: 5 }, size, bounds)).toEqual({ x: 350, y: 10 });
+  });
+
+  it("clamps the bottom edge so the box doesn't cross y=bounds.height", () => {
+    expect(clampToBounds({ x: 350, y: 395 }, size, bounds)).toEqual({ x: 350, y: 390 });
+  });
+
+  it("clamps both axes at once in a corner", () => {
+    expect(clampToBounds({ x: -50, y: -50 }, size, bounds)).toEqual({ x: 20, y: 10 });
   });
 });
