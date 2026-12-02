@@ -387,8 +387,21 @@ export class Simulation {
     this.listeners[event] = list;
   }
 
+  off<E extends keyof SimulationEvents>(event: E, listener: Listener<E>): void {
+    const list = this.listeners[event] as AnyListener[] | undefined;
+    if (!list) return;
+    const index = list.indexOf(listener as unknown as AnyListener);
+    if (index === -1) return;
+    list.splice(index, 1);
+  }
+
   private emit<E extends keyof SimulationEvents>(event: E, payload: SimulationEvents[E]): void {
-    this.listeners[event]?.forEach((listener) => listener(payload));
+    const listeners = this.listeners[event];
+    if (!listeners) return;
+    // Snapshot before iterating: a listener that calls off() (even on
+    // itself) during this loop must not cause another listener to be
+    // skipped because the live array shifted underneath a plain forEach.
+    [...listeners].forEach((listener) => listener(payload));
   }
 
   private deliver(device: Device, at: NetworkInterface, frame: Frame): void {

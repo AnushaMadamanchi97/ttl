@@ -316,6 +316,70 @@ describe("Simulation", () => {
   });
 });
 
+function directLinkNetwork() {
+  const network = new Network();
+  const pcA = network.addDevice("computer", "A");
+  const pcB = network.addDevice("computer", "B");
+  network.connect(pcA.interfaces[0], pcB.interfaces[0]);
+  network.setIpAddress(pcA.interfaces[0], "10.0.0.1/24");
+  network.setIpAddress(pcB.interfaces[0], "10.0.0.2/24");
+  return { network, pcA, pcB };
+}
+
+describe("off()", () => {
+  it("stops a listener from seeing further events without affecting other listeners", () => {
+    const { network, pcA, pcB } = directLinkNetwork();
+    const sim = new Simulation(network);
+
+    const allSends: Frame[] = [];
+    const earlySends: Frame[] = [];
+    const trackAll = (payload: { frame: Frame }) => allSends.push(payload.frame);
+    const trackEarly = (payload: { frame: Frame }) => earlySends.push(payload.frame);
+
+    sim.on("frame-sent", trackAll);
+    sim.on("frame-sent", trackEarly);
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi"); // #1: ARP request, sent immediately
+    sim.tick(); // delivers ARP request to B; B replies synchronously -> #2: ARP reply
+
+    sim.off("frame-sent", trackEarly);
+
+    sim.tick(); // delivers ARP reply to A; A flushes its queue -> #3: the actual text frame
+    settle(sim); // delivers the text frame to B; no further frame-sent
+
+    expect(earlySends.length).toBe(2); // only saw the ARP request + ARP reply
+    expect(allSends.length).toBe(3); // also saw the queued text frame, sent after off()
+  });
+
+  it("does not let a listener removing itself mid-emit cause another listener to be skipped", () => {
+    const { network, pcA, pcB } = directLinkNetwork();
+    const sim = new Simulation(network);
+
+    let selfRemovingCalls = 0;
+    let otherCalls = 0;
+    function selfRemoving() {
+      selfRemovingCalls++;
+      sim.off("frame-sent", selfRemoving);
+    }
+    function other() {
+      otherCalls++;
+    }
+    sim.on("frame-sent", selfRemoving);
+    sim.on("frame-sent", other);
+
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi"); // first frame-sent: ARP request
+
+    expect(selfRemovingCalls).toBe(1);
+    expect(otherCalls).toBe(1); // must still fire despite selfRemoving() unsubscribing mid-emit
+
+    settle(sim);
+    sim.sendIp(pcA.interfaces[0], pcB.interfaces[0].ip as string, "hi again");
+
+    expect(selfRemovingCalls).toBe(1); // stayed off
+    expect(otherCalls).toBeGreaterThan(1); // still subscribed, fires again
+  });
+});
+
 describe("ARP", () => {
   it("resolves B's MAC across a switch", () => {
     const { network, pcA, pcB } = arpNetwork();
