@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { linkEndpoints } from "../../src/ui/geometry";
+import { lerp, linkEndpoints } from "../../src/ui/geometry";
 
 describe("linkEndpoints", () => {
   it("clips a horizontal link to the left/right edges of each box", () => {
@@ -49,5 +49,30 @@ describe("linkEndpoints", () => {
 
     expect(from).toEqual(point);
     expect(to).toEqual(point);
+  });
+});
+
+describe("lerp", () => {
+  const from = { x: 0, y: 0 };
+  const to = { x: 10, y: 20 };
+
+  it("returns `from` at t=0", () => {
+    expect(lerp(from, to, 0)).toEqual(from);
+  });
+
+  it("returns `to` at t=1", () => {
+    expect(lerp(from, to, 1)).toEqual(to);
+  });
+
+  it("returns the midpoint at t=0.5", () => {
+    expect(lerp(from, to, 0.5)).toEqual({ x: 5, y: 10 });
+  });
+
+  it("clamps negative t to `from`", () => {
+    expect(lerp(from, to, -0.3)).toEqual(from);
+  });
+
+  it("clamps t above 1 to `to`", () => {
+    expect(lerp(from, to, 1.4)).toEqual(to);
   });
 });

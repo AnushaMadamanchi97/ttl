@@ -27,6 +27,13 @@ export function linkEndpoints(
   };
 }
 
+// Point at fraction `t` along the line from `from` to `to`, clamped to
+// [0, 1] so a late/early render never overshoots past the endpoints.
+export function lerp(from: Point, to: Point, t: number): Point {
+  const clamped = Math.min(1, Math.max(0, t));
+  return { x: from.x + (to.x - from.x) * clamped, y: from.y + (to.y - from.y) * clamped };
+}
+
 // Where the ray from `center` to `towards` exits `center`'s box: scale the
 // direction vector down until it just touches whichever edge (vertical or
 // horizontal) it would cross first.
