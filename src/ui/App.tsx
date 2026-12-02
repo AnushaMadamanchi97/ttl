@@ -15,6 +15,7 @@ export function App() {
     step,
     setSpeed,
     pingPcCFromPcA,
+    movePosition,
   } = useSimulation();
 
   return (
@@ -33,7 +34,13 @@ export function App() {
           Ping PC-C from PC-A
         </button>
       </div>
-      <NetworkView devices={devices} links={links} positions={positions} packets={packets} />
+      <NetworkView
+        devices={devices}
+        links={links}
+        positions={positions}
+        packets={packets}
+        onDeviceMove={movePosition}
+      />
     </main>
   );
 }
