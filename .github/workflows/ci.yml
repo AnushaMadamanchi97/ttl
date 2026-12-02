@@ -1,0 +1,49 @@
+# Name shown on the GitHub Actions tab and on commit/PR status checks.
+name: CI
+
+on:
+  push:
+    # Only run on pushes to main. Without this filter, pushing to a branch
+    # that also has an open PR into main would trigger two runs for the same
+    # commit: one from this `push` event and one from `pull_request` below.
+    branches: [main]
+  pull_request:
+    # Run on PRs targeting main, regardless of which branch they come from.
+    branches: [main]
+
+# Default GITHUB_TOKEN permissions can be broad (and even read-write)
+# depending on repo settings. This workflow only reads the repo and runs
+# local npm scripts, so it's scoped down to least-privilege read-only.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Run on GitHub's standard Linux runner image.
+    runs-on: ubuntu-latest
+    steps:
+      # Clone the repo at the triggering commit into the runner's workspace.
+      - uses: actions/checkout@v4
+
+      # Install Node 22 and configure npm's dependency cache, keyed off
+      # package-lock.json, so repeat runs skip re-downloading packages.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Install exact versions from package-lock.json. Unlike `npm install`,
+      # `npm ci` fails if the lockfile and package.json are out of sync,
+      # and never modifies the lockfile — making installs reproducible.
+      - run: npm ci
+
+      # Static analysis: catch style/correctness issues before they merge.
+      - run: npm run lint
+
+      # Run the full Vitest suite once (non-watch) and fail the job on any
+      # failing test.
+      - run: npm test
+
+      # Type-check (tsc -b) then produce a production build, catching type
+      # errors and build-time failures that lint/tests wouldn't.
+      - run: npm run build
