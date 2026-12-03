@@ -13,6 +13,7 @@ export interface PacketView {
   point: Point;
   kind: PacketKind;
   dropped: boolean;
+  frame: Frame;
 }
 
 export function usePacketAnimation(
@@ -143,6 +144,7 @@ export function usePacketAnimation(
       point: pointAt(track, endpoints.from, endpoints.to, now),
       kind: track.kind,
       dropped: track.status === "dropped",
+      frame: track.frame,
     });
   }
 
