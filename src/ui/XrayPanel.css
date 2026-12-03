@@ -1,0 +1,83 @@
+.network-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.xray-panel {
+  width: 260px;
+  flex-shrink: 0;
+  border: 1px solid #d7dbe0;
+  border-radius: 8px;
+  padding: 12px;
+  font-family: sans-serif;
+  font-size: 13px;
+  background: #ffffff;
+}
+
+.xray-panel-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  color: #8a929c;
+  text-align: center;
+}
+
+.xray-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.xray-panel-header h2 {
+  font-size: 15px;
+  margin: 0;
+}
+
+.xray-panel-close {
+  border: none;
+  background: none;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  color: #5a6270;
+}
+
+.xray-layer {
+  border-top: 1px solid #ebeef2;
+  padding: 8px 0;
+}
+
+.xray-layer:first-of-type {
+  border-top: none;
+}
+
+.xray-layer h3 {
+  font-size: 13px;
+  margin: 0 0 4px;
+}
+
+.xray-layer-summary {
+  color: #5a6270;
+  font-style: italic;
+  margin: 0 0 6px;
+}
+
+.xray-field {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: monospace;
+  font-size: 12px;
+}
+
+.xray-field dt {
+  color: #8a929c;
+}
+
+.xray-field dd {
+  margin: 0;
+  text-align: right;
+}

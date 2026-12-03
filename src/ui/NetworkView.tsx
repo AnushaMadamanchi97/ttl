@@ -1,5 +1,6 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { Device } from "../engine/topology";
+import type { Frame } from "../engine/simulation";
 import { DeviceNode } from "./DeviceNode";
 import { LinkLine } from "./LinkLine";
 import { PacketDot } from "./PacketDot";
@@ -15,6 +16,8 @@ interface NetworkViewProps {
   positions: Map<string, Point>;
   packets: PacketView[];
   onDeviceMove: (deviceId: string, point: Point) => void;
+  selectedPacketId: number | null;
+  onSelectPacket: (id: number, frame: Frame) => void;
 }
 
 // Converts a pointer's screen (client) coordinates into the <svg>'s own
@@ -33,7 +36,15 @@ function toSvgPoint(svg: SVGSVGElement, clientX: number, clientY: number): Point
   return { x: svgPoint.x, y: svgPoint.y };
 }
 
-export function NetworkView({ devices, links, positions, packets, onDeviceMove }: NetworkViewProps) {
+export function NetworkView({
+  devices,
+  links,
+  positions,
+  packets,
+  onDeviceMove,
+  selectedPacketId,
+  onSelectPacket,
+}: NetworkViewProps) {
   const [draggingId, setDraggingId] = useState<string | null>(null);
   // Written once per drag (pointerdown) and read on every pointermove, but
   // never itself drives what's rendered — only the derived, clamped
@@ -121,7 +132,14 @@ export function NetworkView({ devices, links, positions, packets, onDeviceMove }
       </g>
       <g className="packets">
         {packets.map((packet) => (
-          <PacketDot key={packet.id} point={packet.point} kind={packet.kind} dropped={packet.dropped} />
+          <PacketDot
+            key={packet.id}
+            point={packet.point}
+            kind={packet.kind}
+            dropped={packet.dropped}
+            selected={selectedPacketId === packet.id}
+            onClick={() => onSelectPacket(packet.id, packet.frame)}
+          />
         ))}
       </g>
     </svg>

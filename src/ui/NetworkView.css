@@ -57,6 +57,20 @@
   fill: #5a6270;
 }
 
+.packet-dot-group {
+  cursor: pointer;
+}
+
+.packet-dot-hit-area {
+  fill: transparent;
+}
+
+.packet-dot-ring {
+  fill: none;
+  stroke: #ffc53d;
+  stroke-width: 3;
+}
+
 .packet-dot {
   stroke: #ffffff;
   stroke-width: 2;
